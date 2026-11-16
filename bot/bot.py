@@ -31,18 +31,20 @@ from telegram.ext import (
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 from database import dal
 from database import slot
+from database import logsafe
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logsafe.install()           # bot tokens / API keys never reach the log
 log = logging.getLogger(__name__)
 
-# Which bot this process runs: BOT_SLOT=1 (default) or BOT_SLOT=2 ... Each bot has its own
-# token in .env (BOT_TOKEN_1, BOT_TOKEN_2; plain BOT_TOKEN still works for bot 1) and its own
-# separate database, so two bots never mix plans, members or payments.
+# Which bot this process runs: BOT_SLOT=1 (default) ... 5. Each bot has its own token in .env
+# (BOT_TOKEN_1 ... BOT_TOKEN_5; plain BOT_TOKEN still works for bot 1). All bots share one
+# database; every member, plan and payment is tagged with its bot, and this process only ever
+# sees (and sends to) the members of its own bot.
 BOT_SLOT = int(os.environ.get("BOT_SLOT", "1") or 1)
 slot.set_default(BOT_SLOT)
 BOT_TOKEN = slot.bot_token(BOT_SLOT)
-GROUP_CHAT_ID_ENV = os.environ.get("GROUP_CHAT_ID", "")
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
 DASHBOARD_URL = os.environ.get("DASHBOARD_URL", "http://localhost:5000")
 
@@ -52,13 +54,12 @@ VEROTEL_SIGNATURE_KEY = os.environ.get("VEROTEL_SIGNATURE_KEY", "")
 stripe.api_key = STRIPE_SECRET_KEY
 
 dal.init_db()
+dal.import_legacy_channel_env()
 
 
 def _group_chat_id():
-    """Channel/group the bot manages — set from Settings in the dashboard,
-    with the GROUP_CHAT_ID env var only as a fallback."""
-    env_fallback = GROUP_CHAT_ID_ENV if BOT_SLOT == 1 else ""   # the env fallback belongs to bot 1 only
-    return (dal.get_setting("group_chat_id", "") or "").strip() or env_fallback
+    """The channel this bot manages (connected from the dashboard with "Connect a channel")."""
+    return dal.get_channel(BOT_SLOT)["id"]
 
 
 BANNED_TEXT = "🚫 Sorry, you can't use this service."

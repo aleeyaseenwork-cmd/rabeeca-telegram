@@ -14,10 +14,11 @@ import logging
 
 log = logging.getLogger(__name__)
 
-# Folder where the dashboard drops broadcast media and the bot picks it up. Both run on the
-# same server, so a plain folder works. Override with BROADCAST_MEDIA_DIR in .env if needed.
-BROADCAST_MEDIA_DIR = os.environ.get("BROADCAST_MEDIA_DIR") or os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "broadcast_media")
+# Where the dashboard drops broadcast media and the bot picks it up (same server). With Docker this is
+# inside the persistent /data volume; otherwise it stays next to the project, exactly as before.
+BROADCAST_MEDIA_DIR = os.path.join(
+    os.environ.get("DATA_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."),
+    "broadcast_media")
 
 _BACKEND = os.environ.get("DB_BACKEND", "sqlite").strip().lower()
 
@@ -63,7 +64,43 @@ finish_broadcast = _impl.finish_broadcast
 interrupt_stuck_broadcasts = _impl.interrupt_stuck_broadcasts
 get_subscriber = _impl.get_subscriber
 get_subscriber_by_telegram_id = _impl.get_subscriber_by_telegram_id
+get_subscribers_by_telegram_id = _impl.get_subscribers_by_telegram_id
+claim_event = _impl.claim_event
+release_event = _impl.release_event
 get_latest_pending_subscriber = _impl.get_latest_pending_subscriber  # back-compat alias
+
+
+# ------------------------------------------------ channel per bot ----------
+# Each bot manages one channel. Bot 1 keeps the settings keys it has always used, so an
+# existing "group_chat_id" is picked up unchanged; bots 2..5 add a "_<n>" suffix.
+
+def _channel_keys(n):
+    suffix = "" if int(n) == 1 else f"_{int(n)}"
+    return f"group_chat_id{suffix}", f"group_chat_title{suffix}", f"group_chat_title_for{suffix}"
+
+
+def get_channel(n):
+    """{"id": ..., "title": ...} for bot `n` ("" when nothing is connected). The title is only
+    shown while it still belongs to the saved id."""
+    id_key, title_key, for_key = _channel_keys(n)
+    channel_id = (get_setting(id_key, "") or "").strip()
+    title = get_setting(title_key, "") if channel_id and get_setting(for_key, "") == channel_id else ""
+    return {"id": channel_id, "title": title or ""}
+
+
+def set_channel(n, channel_id, title=""):
+    id_key, title_key, for_key = _channel_keys(n)
+    set_setting(id_key, str(channel_id))
+    set_setting(title_key, title or "")
+    set_setting(for_key, str(channel_id))
+
+
+def import_legacy_channel_env():
+    """Old installs had the channel in a GROUP_CHAT_ID .env variable. It now lives in the
+    dashboard ("Connect a channel"); carry an old value over once so nothing stops working."""
+    legacy = (os.environ.get("GROUP_CHAT_ID") or "").strip()
+    if legacy and not get_channel(1)["id"]:
+        set_channel(1, legacy)
 
 
 # --------------------------------------------------- wrapped write ops ----
@@ -99,8 +136,8 @@ def delete_subscriber(sub_id):
         log.warning("Could not remove deleted subscriber %s from Sheets: %s", sub_id, e)
 
 
-def create_panel(name, message_text, buttons):
-    _impl.create_panel(name, message_text, buttons)
+def create_panel(name, message_text, buttons, bot_slot=None):
+    _impl.create_panel(name, message_text, buttons, bot_slot)
     try:
         panels = _impl.get_panels()
         if panels:
@@ -109,8 +146,8 @@ def create_panel(name, message_text, buttons):
         log.warning("Could not mirror new panel to Sheets: %s", e)
 
 
-def update_panel(panel_id, name, message_text, buttons, active=1):
-    _impl.update_panel(panel_id, name, message_text, buttons, active)
+def update_panel(panel_id, name, message_text, buttons, active=1, bot_slot=None):
+    _impl.update_panel(panel_id, name, message_text, buttons, active, bot_slot)
     try:
         match = next((p for p in _impl.get_panels() if p["id"] == str(panel_id)), None)
         if match:

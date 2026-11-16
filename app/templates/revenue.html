@@ -16,7 +16,7 @@
       <div class="header-row">
         <div>
           <h1>Revenue</h1>
-          <p class="subtitle">Every successful payment in the selected date range{% if bot_label %} <span class="bot-label">&middot; {{ bot_label }}</span>{% endif %}</p>
+          <p class="subtitle">Every successful payment in the selected date range</p>
         </div>
         <div class="header-actions">
           <a href="/" class="btn-outline"><svg viewBox="0 0 24 24"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg> Back to dashboard</a>
@@ -35,6 +35,7 @@
         <button class="btn-outline range-preset" data-preset="this-month" type="button">This month</button>
         <button class="btn-outline range-preset" data-preset="last-month" type="button">Last month</button>
         <button class="btn-outline range-preset" data-preset="last-30" type="button">Last 30 days</button>
+        <select id="botFilter" class="pill-select hidden" title="Show one bot's payments"></select>
         <button class="btn-outline" id="exportXlsxBtn" type="button" disabled>Export Excel</button>
         <button class="btn-outline" id="exportPdfBtn" type="button" disabled>Export PDF</button>
       </div>
@@ -43,7 +44,7 @@
 
     <div class="table-outer">
       <div class="table-wrap">
-        <table class="revenue-table">
+        <table class="revenue-table no-bot-col">
           <thead>
             <tr>
               <th>Date (UTC)</th>
@@ -53,10 +54,11 @@
               <th class="num">Amount</th>
               <th>Currency</th>
               <th>Provider</th>
+              <th class="col-bot">Bot</th>
             </tr>
           </thead>
           <tbody id="paymentsBody">
-            <tr><td colspan="7" style="text-align:center;color:var(--text-muted)">Pick a date range</td></tr>
+            <tr><td colspan="8" style="text-align:center;color:var(--text-muted)">Pick a date range</td></tr>
           </tbody>
         </table>
       </div>
@@ -74,13 +76,32 @@
   // the range whose table is on screen right now: the export always matches what you see
   let shownRange = null;
 
+  // bots: names come from Telegram (via the tokens in .env). With one bot nothing extra is shown.
+  let botNames = {};
+  async function loadBots() {
+    try {
+      const res = await fetch("/api/bots");
+      if (!res.ok) return;
+      const bots = (await res.json()).bots || [];
+      bots.forEach(b => { botNames[b.slot] = b.label; });
+      if (bots.length > 1) {
+        const sel = document.getElementById("botFilter");
+        sel.innerHTML = '<option value="">All bots</option>' + bots.map(b => `<option value="${b.slot}">${escapeHtml(b.label)}</option>`).join("");
+        sel.classList.remove("hidden");
+        document.querySelector(".revenue-table").classList.remove("no-bot-col");
+        sel.addEventListener("change", loadRevenue);
+      }
+    } catch (e) { /* the page works without bot names */ }
+  }
+  const botParam = () => { const v = document.getElementById("botFilter").value; return v ? "&bot=" + encodeURIComponent(v) : ""; };
+
   async function exportShown(format, btn) {
     if (!shownRange) return;
     const label = btn.textContent;
     btn.disabled = true;
     btn.textContent = "Preparing...";
     try {
-      const res = await fetch(`/api/revenue/export?start=${shownRange.start}&end=${shownRange.end}&format=${format}`);
+      const res = await fetch(`/api/revenue/export?start=${shownRange.start}&end=${shownRange.end}&format=${format}${shownRange.bot}`);
       if (res.status === 401) { window.location.href = "/login"; return; }
       if (!res.ok) {
         let msg = "Could not create the file.";
@@ -109,12 +130,12 @@
     const body = document.getElementById("paymentsBody");
     if (!start || !end) { out.textContent = "Pick a start and end date."; return; }
 
-    const res = await fetch(`/api/stats/revenue-range?start=${start}&end=${end}`);
+    const res = await fetch(`/api/stats/revenue-range?start=${start}&end=${end}${botParam()}`);
     if (res.status === 401) { window.location.href = "/login"; return; }
     const data = await res.json();
     if (!res.ok) { out.textContent = data.error || "Could not load revenue."; return; }
 
-    shownRange = { start, end };
+    shownRange = { start, end, bot: botParam() };
     document.getElementById("exportXlsxBtn").disabled = false;
     document.getElementById("exportPdfBtn").disabled = false;
 
@@ -124,7 +145,7 @@
 
     const payments = data.payments || [];
     if (!payments.length) {
-      body.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted)">No successful payments in this range</td></tr>`;
+      body.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted)">No successful payments in this range</td></tr>`;
       return;
     }
     body.innerHTML = payments.map(p => `
@@ -136,6 +157,7 @@
         <td class="num">${Number(p.amount || 0).toFixed(2)}</td>
         <td>${escapeHtml(p.currency || "-")}</td>
         <td>${escapeHtml(p.provider || "-")}</td>
+        <td class="col-bot">${escapeHtml(botNames[p.bot_slot] || "Bot " + p.bot_slot)}</td>
       </tr>`).join("");
   }
 
@@ -160,7 +182,7 @@
     btn.addEventListener("click", () => setRange(btn.dataset.preset));
   });
 
-  setRange("this-month");   // open on the current month
+  loadBots().then(() => setRange("this-month"));   // open on the current month
 </script>
 </body>
 </html>

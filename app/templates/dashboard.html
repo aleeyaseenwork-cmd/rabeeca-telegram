@@ -22,7 +22,6 @@
           <span class="last-updated">Updated <span id="currentDate"></span></span>
           <button class="icon-btn" id="refreshBtn" title="Refresh"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></button>
           <button class="icon-btn" id="darkModeBtn" title="Toggle dark mode"></button>
-          <select id="botSelect" class="bot-select hidden" title="Switch bot"></select>
           <button class="btn-outline" id="channelBtn"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg> Connect a channel</button>
           <button class="btn-outline" id="broadcastBtn"><svg viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg> Broadcast</button>
           <a href="/revenue" class="btn-outline" id="revenueBtn"><svg viewBox="0 0 24 24"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg> Revenue</a>
@@ -79,6 +78,7 @@
             <svg class="search-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             <input type="text" id="searchInput" placeholder="Search username or Telegram ID...">
           </div>
+          <select id="botFilter" class="pill-select hidden" title="Show one bot's members"></select>
           <select id="statusFilter" class="pill-select pill-status">
             <option value="">All statuses</option>
             <option value="active">Active</option>
@@ -119,11 +119,12 @@
 
         <div class="table-outer">
           <div class="table-wrap">
-            <table id="subsTable">
+            <table id="subsTable" class="no-bot-col">
               <thead>
                 <tr>
                   <th>User ID</th>
                   <th>Username</th>
+                  <th class="col-bot">Bot / Channel</th>
                   <th>Plan</th>
                   <th>Duration</th>
                   <th>Price</th>
@@ -167,6 +168,10 @@
       <h2 id="panelModalTitle">New Panel</h2>
       <label>Panel name</label>
       <input type="text" id="panelName">
+      <div id="panelBotRow" class="hidden">
+        <label>Which bot shows this panel</label>
+        <select id="panelBot"></select>
+      </div>
       <label>Message text</label>
       <textarea id="panelMessage" rows="4"></textarea>
       <label>Buttons</label>
@@ -212,15 +217,23 @@
 
   <!-- Connect a channel modal -->
   <div id="channelModal" class="modal hidden">
-    <div class="modal-box">
+    <div class="modal-box wide">
       <h2>Connect a channel</h2>
-      <p class="hint" id="chBot"></p>
-      <p class="hint" id="chCurrent"></p>
-      <label>Channel ID</label>
-      <input type="text" id="chInput" placeholder="-1001234567890, 1234567890 or @channelname" autocomplete="off">
-      <p class="hint">1. Add your bot to the channel as an <b>administrator</b> (with "Invite users" and "Ban users").<br>2. Paste the channel ID here (with or without the -100) and press Connect.</p>
-      <p class="hint">The bot token is <b>not</b> entered here. For security it lives only in the server's <b>.env</b> file (BOT_TOKEN_1 for the first bot, BOT_TOKEN_2 for the second), and the developer adds it there.</p>
+      <p class="hint">1. Add your bot to its channel as an <b>administrator</b> (with "Invite users" and "Ban users").<br>2. Pick the bot, paste the channel ID (with or without the -100) and press Connect.</p>
+      <div class="ch-form">
+        <div>
+          <label>Bot</label>
+          <select id="chBot"></select>
+        </div>
+        <div>
+          <label>Channel ID</label>
+          <input type="text" id="chInput" placeholder="-1001234567890, 1234567890 or @channelname" autocomplete="off">
+        </div>
+      </div>
       <div id="chResult" class="ch-result hidden"></div>
+      <h3 class="ch-heading">Your bots and their channels</h3>
+      <div id="chList"></div>
+      <p class="hint">Bot tokens are <b>not</b> entered here. For security they live only in the server's <b>.env</b> file (BOT_TOKEN_1, BOT_TOKEN_2 ...), where the developer adds them. Each bot's real name shows up here by itself.</p>
       <div class="modal-actions">
         <button id="chCloseBtn" class="secondary" type="button">Close</button>
         <button id="chConnectBtn" type="button">Connect</button>
@@ -232,6 +245,10 @@
   <div id="broadcastModal" class="modal hidden">
     <div class="modal-box wide">
       <h2>Broadcast</h2>
+      <div id="bcBotRow" class="hidden">
+        <label>Send from bot</label>
+        <select id="bcBot"></select>
+      </div>
       <label>Message</label>
       <textarea id="bcMessage" rows="5" placeholder="Write your message..."></textarea>
       <p class="hint">Plain text, up to 4096 characters (1024 if you attach a file, since it becomes the caption).</p>
@@ -432,9 +449,7 @@
         <input type="checkbox" id="providerVerotel" value="verotel"> CardBilling (Verotel)
       </label>
       <p class="hint">If more than one is active, the bot will ask the buyer which one to pay with.</p>
-      <label>Telegram group / channel ID the bot manages</label>
-      <input type="text" id="settingGroupId" placeholder="e.g. -1001234567890">
-      <p class="hint">Add the bot to your channel as an admin (with "Invite users" + "Ban users"), then paste its ID here. Takes effect immediately, no redeploy.</p>
+      <p class="hint">Channels are connected with the "Connect a channel" button at the top of the dashboard.</p>
       <label>Bot link for your website</label>
       <div class="copy-row">
         <input type="text" id="settingBotLink" readonly placeholder="loading...">

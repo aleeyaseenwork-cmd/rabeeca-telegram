@@ -1,0 +1,26 @@
+# secrets and local data must never be baked into an image
+.env
+.env.*
+!.env.example
+database/google_service_account.json
+*.json.key
+database/*.db
+database/*.db-*
+database/*.bak
+database/.secret_key
+broadcast_media/
+data/
+
+# noise
+.git
+.gitignore
+.dockerignore
+Dockerfile
+docker-compose.yml
+__pycache__/
+*.pyc
+.venv/
+venv/
+tests/
+*.md
+!README.md

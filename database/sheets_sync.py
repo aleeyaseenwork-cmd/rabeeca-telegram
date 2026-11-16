@@ -32,7 +32,7 @@ CREDENTIALS_PATH = os.path.join(os.path.dirname(__file__), "google_service_accou
 SUBSCRIBER_HEADERS = [
     "id", "telegram_user_id", "telegram_username", "button_text", "duration_type",
     "custom_days", "price", "currency", "status", "auto_renew", "purchase_count", "link_sent",
-    "start_date", "expiry_date", "provider", "created_at", "cancelled",
+    "start_date", "expiry_date", "provider", "created_at", "cancelled", "bot_slot",
 ]
 PAYMENT_HEADERS = [
     "id", "subscriber_id", "telegram_user_id", "amount", "currency",
@@ -41,10 +41,21 @@ PAYMENT_HEADERS = [
 PANEL_HEADERS = ["id", "name", "message_text", "buttons", "active", "created_at"]
 
 
+def _credentials_info():
+    """The service-account credentials: GOOGLE_SERVICE_ACCOUNT_JSON (the JSON itself, handy on
+    hosting platforms where mounting a file is awkward), else the credentials file."""
+    raw = (os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON") or "").strip()
+    if raw:
+        import json
+        return json.loads(raw)
+    return None
+
+
 def is_enabled():
     if os.environ.get("GOOGLE_SHEETS_ENABLED", "1") == "0":
         return False
-    return bool(os.environ.get("GOOGLE_SHEET_ID")) and os.path.exists(CREDENTIALS_PATH)
+    has_credentials = bool((os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON") or "").strip()) or os.path.exists(CREDENTIALS_PATH)
+    return bool(os.environ.get("GOOGLE_SHEET_ID")) and has_credentials
 
 
 def _get_spreadsheet():
@@ -58,22 +69,20 @@ def _get_spreadsheet():
     sheet_id = os.environ.get("GOOGLE_SHEET_ID", "")
     if not sheet_id:
         raise RuntimeError("GOOGLE_SHEET_ID is not set in .env")
-    if not os.path.exists(CREDENTIALS_PATH):
-        raise RuntimeError(f"Credentials file not found at {CREDENTIALS_PATH}")
-
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
-    creds = Credentials.from_service_account_file(CREDENTIALS_PATH, scopes=scopes)
+    info = _credentials_info()
+    if info is not None:
+        creds = Credentials.from_service_account_info(info, scopes=scopes)
+    elif os.path.exists(CREDENTIALS_PATH):
+        creds = Credentials.from_service_account_file(CREDENTIALS_PATH, scopes=scopes)
+    else:
+        raise RuntimeError("No Google credentials: set GOOGLE_SERVICE_ACCOUNT_JSON or add the credentials file")
     _client = gspread.authorize(creds)
     _spreadsheet = _client.open_by_key(sheet_id)
     return _spreadsheet
 
 
 def _get_worksheet(title, headers):
-    # bot 1 keeps the original tab names; bot N mirrors into "<tab> (Bot N)" so the
-    # ids of different bots can never overwrite each other's rows
-    from database import slot
-    if slot.get() != 1:
-        title = f"{title} (Bot {slot.get()})"
     if title in _worksheet_cache:
         return _worksheet_cache[title]
 

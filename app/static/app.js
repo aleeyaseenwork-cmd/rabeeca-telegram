@@ -31,7 +31,7 @@ let allPanels = [];
 
 // ---------- overview stats ----------
 async function loadStats() {
-  const res = await fetch("/api/stats");
+  const res = await fetch("/api/stats" + botQuery("?"));
   const data = await res.json();
   currencySymbol = data.currency_symbol || "$";
   document.getElementById("statTotalRevenue").textContent = currencySymbol + data.total_revenue.toFixed(2);
@@ -58,6 +58,8 @@ async function loadSubscribers() {
     search, status, pay_status: payStatus,
     page: currentPage, page_size: pageSize,
   });
+  const bot = currentBotFilter();
+  if (bot) params.set("bot", bot);
   const res = await fetch("/api/subscribers?" + params.toString());
   const data = await res.json();
 
@@ -96,7 +98,7 @@ function renderSubsTable(rows) {
   const tbody = document.getElementById("subsTableBody");
   tbody.innerHTML = "";
   if (rows.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="13" style="text-align:center;color:var(--text-muted)">No subscribers found</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="14" style="text-align:center;color:var(--text-muted)">No subscribers found</td></tr>`;
     return;
   }
   rows.forEach(r => {
@@ -105,6 +107,7 @@ function renderSubsTable(rows) {
     tr.innerHTML = `
       <td class="mono">${escapeHtml(r.telegram_user_id)}</td>
       <td>${r.telegram_username ? "@" + escapeHtml(r.telegram_username) : "-"}</td>
+      <td class="col-bot bot-cell">${botCellHtml(r.bot_slot)}</td>
       <td>${escapeHtml(r.button_text || "-")}</td>
       <td><span class="badge ${r.duration_type}">${escapeHtml(r.duration_type || "-")}${r.duration_type === "custom" && r.custom_days ? " (" + r.custom_days + "d)" : ""}</span></td>
       <td>${currencySymbol}${(r.price || 0).toFixed(2)}</td>
@@ -178,6 +181,7 @@ function viewSubscriber(id) {
   const rows = [
     ["User ID", r.telegram_user_id],
     ["Username", r.telegram_username ? "@" + r.telegram_username : "-"],
+    ...(BOTS.length > 1 ? [["Bot / Channel", botLabel(r.bot_slot) + (botChannelName(r.bot_slot) ? " -> " + botChannelName(r.bot_slot) : "")]] : []),
     ["Plan", r.button_text || "-"],
     ["Duration", r.duration_type || "-"],
     ["Price", currencySymbol + (r.price || 0).toFixed(2)],
@@ -247,7 +251,9 @@ function currentExportParams() {
   const search = document.getElementById("searchInput").value;
   const status = document.getElementById("statusFilter").value;
   const payStatus = document.getElementById("payStatusFilter").value;
-  return new URLSearchParams({ search, status, pay_status: payStatus });
+  const params = new URLSearchParams({ search, status, pay_status: payStatus });
+  if (currentBotFilter()) params.set("bot", currentBotFilter());
+  return params;
 }
 document.getElementById("exportBtnHeader").addEventListener("click", () => {
   window.location.href = "/api/subscribers/export.csv?" + currentExportParams().toString();
@@ -467,7 +473,7 @@ async function loadPanels() {
     div.className = "panel-card";
     div.innerHTML = `
       <div class="panel-card-main">
-        <h3>${escapeHtml(p.name)}</h3>
+        <h3>${escapeHtml(p.name)}${BOTS.length > 1 ? `<span class="panel-bot-tag">${escapeHtml(botHandle(p.bot_slot))}</span>` : ""}</h3>
         <p>${escapeHtml(p.message_text)}</p>
         <div class="panel-buttons-preview">
           ${p.buttons.map(b => `<span>${escapeHtml(b.text)} · ${currencySymbol}${Number(b.price).toFixed(2)} · ${escapeHtml(b.duration_type)}</span>`).join("")}
@@ -513,6 +519,7 @@ document.getElementById("newPanelBtn").addEventListener("click", async () => {
   document.getElementById("panelModalTitle").textContent = "New Panel";
   document.getElementById("panelName").value = "New Panel";
   document.getElementById("panelMessage").value = "Choose a plan below to get access.";
+  if (BOTS.length > 1) document.getElementById("panelBot").value = currentBotFilter() || String(BOTS[0].slot);
   renderButtonsEditor([{ text: "1 Month", price: 25, duration_type: "monthly" }]);
   openPanelModal();
 });
@@ -523,6 +530,7 @@ async function editPanel(p) {
   document.getElementById("panelModalTitle").textContent = "Edit Panel";
   document.getElementById("panelName").value = p.name;
   document.getElementById("panelMessage").value = p.message_text;
+  if (BOTS.length > 1) document.getElementById("panelBot").value = String(p.bot_slot || 1);
   renderButtonsEditor(p.buttons);
   openPanelModal();
 }
@@ -585,18 +593,18 @@ document.getElementById("panelSaveBtn").addEventListener("click", async () => {
     return btn;
   });
 
-  if (editingPanelId) {
-    await fetch(`/api/panels/${editingPanelId}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, message_text, buttons, active: 1 }),
-    });
-  } else {
-    await fetch("/api/panels", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, message_text, buttons }),
-    });
+  const payload = { name, message_text, buttons, active: 1 };
+  if (BOTS.length > 1) payload.bot_slot = Number(document.getElementById("panelBot").value);
+  const res = await fetch(editingPanelId ? `/api/panels/${editingPanelId}` : "/api/panels", {
+    method: editingPanelId ? "PUT" : "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    let msg = "Could not save the panel.";
+    try { msg = (await res.json()).error || msg; } catch (e) { /* keep the default */ }
+    alert(msg);
+    return;
   }
   closePanelModal();
   loadPanels();
@@ -688,7 +696,6 @@ document.getElementById("settingsBtn").addEventListener("click", async () => {
   document.getElementById("providerStripe").checked = activeProviders.includes("stripe");
   document.getElementById("providerCcbill").checked = activeProviders.includes("ccbill");
   document.getElementById("providerVerotel").checked = activeProviders.includes("verotel");
-  document.getElementById("settingGroupId").value = s.group_chat_id || "";
   loadBotLink();
   document.getElementById("settingReminderDays").value = s.reminder_days_before || 3;
   document.getElementById("settingAutoKick").checked = s.auto_kick_on_expiry === "1";
@@ -708,19 +715,24 @@ document.getElementById("settingsSaveBtn").addEventListener("click", async () =>
   if (document.getElementById("providerStripe").checked) providers.push("stripe");
   if (document.getElementById("providerCcbill").checked) providers.push("ccbill");
   if (document.getElementById("providerVerotel").checked) providers.push("verotel");
-  await fetch("/api/settings", {
+  const settingsRes = await fetch("/api/settings", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       dashboard_title: document.getElementById("settingTitle").value,
       currency_symbol: document.getElementById("settingCurrency").value,
       active_providers: providers.join(","),
-      group_chat_id: document.getElementById("settingGroupId").value.trim(),
       reminder_days_before: document.getElementById("settingReminderDays").value,
       auto_kick_on_expiry: document.getElementById("settingAutoKick").checked ? "1" : "0",
       admin_ids,
     }),
   });
+  if (!settingsRes.ok) {
+    let msg = "Could not save the settings.";
+    try { msg = (await settingsRes.json()).error || msg; } catch (e) { /* keep the default */ }
+    alert(msg);
+    return;
+  }
   document.getElementById("dashTitle").textContent = document.getElementById("settingTitle").value;
   document.getElementById("settingsModal").classList.add("hidden");
   allPanels = [];
@@ -892,7 +904,7 @@ function bcRenderList(list) {
       <div class="bc-row">
         <div class="bc-main">
           <div class="bc-title">${escapeHtml(preview)}${(b.message_text || "").trim().length > 70 ? "..." : ""}</div>
-          <div class="bc-meta">${escapeHtml(BC_AUDIENCE[b.audience] || b.audience)} \u00b7 ${escapeHtml(when)}${b.media_type ? " \u00b7 " + escapeHtml(b.media_type) + ": " + escapeHtml(b.media_name || "") : ""}</div>
+          <div class="bc-meta">${BOTS.length > 1 ? escapeHtml(botHandle(b.bot_slot)) + " \u00b7 " : ""}${escapeHtml(BC_AUDIENCE[b.audience] || b.audience)} \u00b7 ${escapeHtml(when)}${b.media_type ? " \u00b7 " + escapeHtml(b.media_type) + ": " + escapeHtml(b.media_name || "") : ""}</div>
           <div class="bc-meta">${counts}</div>
           ${b.error ? `<div class="bc-error">${escapeHtml(b.error)}</div>` : ""}
         </div>
@@ -924,6 +936,7 @@ async function bcCancel(id) {
 
 function bcOpen() {
   bcNote("");
+  if (BOTS.length > 1 && !document.getElementById("bcBot").value && currentBotFilter()) document.getElementById("bcBot").value = currentBotFilter();
   const now = new Date();
   const pad = n => String(n).padStart(2, "0");
   document.getElementById("bcWhen").min =
@@ -989,7 +1002,7 @@ document.getElementById("bcSendBtn").addEventListener("click", async () => {
   btn.disabled = true;
   try {
     bcNote("Checking the audience...");
-    const cres = await fetch(`/api/broadcasts/audience-count?audience=${audience}`);
+    const cres = await fetch(`/api/broadcasts/audience-count?audience=${audience}&bot=${bcBotValue()}`);
     const cdata = await cres.json();
     if (!cres.ok) { bcNote(cdata.error || "Could not count the audience.", "error"); return; }
     const count = cdata.count;
@@ -1003,6 +1016,7 @@ document.getElementById("bcSendBtn").addEventListener("click", async () => {
     const fd = new FormData();
     fd.append("message", message);
     fd.append("audience", audience);
+    fd.append("bot", bcBotValue());
     fd.append("mode", mode);
     if (when) fd.append("scheduled_at", when.toISOString());
     if (file) {
@@ -1028,28 +1042,57 @@ document.getElementById("bcSendBtn").addEventListener("click", async () => {
 });
 
 
-// ---------- bot switcher (only when more than one bot is configured in .env) ----------
-(async function initBotSwitcher() {
+// ---------- bots (real names come from Telegram, using the tokens in the server's .env) ----------
+let BOTS = [];
+
+function botByslot(n) { return BOTS.find(b => b.slot === Number(n)); }
+function botLabel(n) { const b = botByslot(n); return b ? b.label : "Bot " + n; }
+function botHandle(n) { const b = botByslot(n); return b && b.username ? "@" + b.username : "Bot " + n; }
+function botChannelName(n) { const b = botByslot(n); return b ? (b.channel_name || b.channel_id || "") : ""; }
+function botCellHtml(n) {
+  const channel = botChannelName(n);
+  return `<b>${escapeHtml(botHandle(n))}</b>` + (channel ? `<small>${escapeHtml(channel)}</small>` : "");
+}
+function currentBotFilter() { return document.getElementById("botFilter").value || ""; }
+function botQuery(prefix) { const f = currentBotFilter(); return f ? prefix + "bot=" + encodeURIComponent(f) : ""; }
+function bcBotValue() { return BOTS.length > 1 ? document.getElementById("bcBot").value : "1"; }
+
+function fillBotSelect(select, withAll) {
+  const keep = select.value;
+  select.innerHTML = (withAll ? '<option value="">All bots</option>' : "") +
+    BOTS.map(b => `<option value="${b.slot}">${escapeHtml(b.label)}</option>`).join("");
+  if ([...select.options].some(o => o.value === keep)) select.value = keep;
+}
+
+function applyBots() {
+  const multi = BOTS.length > 1;
+  document.getElementById("subsTable").classList.toggle("no-bot-col", !multi);   // one bot: nothing changes
+  document.getElementById("botFilter").classList.toggle("hidden", !multi);
+  document.getElementById("panelBotRow").classList.toggle("hidden", !multi);
+  document.getElementById("bcBotRow").classList.toggle("hidden", !multi);
+  fillBotSelect(document.getElementById("botFilter"), true);
+  fillBotSelect(document.getElementById("panelBot"), false);
+  fillBotSelect(document.getElementById("bcBot"), false);
+  fillBotSelect(document.getElementById("chBot"), false);
+  if (allSubscriberRows.length) renderSubsTable(allSubscriberRows);   // names arrive after the first draw
+  renderChannelList();
+}
+
+async function loadBots() {
   try {
     const res = await fetch("/api/bots");
-    if (!res.ok) return;
-    const data = await res.json();
-    if (data.bots.length < 2) return;                      // one bot: no switcher, nothing changes
-    const sel = document.getElementById("botSelect");
-    sel.innerHTML = data.bots.map(b =>
-      `<option value="${b.slot}"${b.slot === data.current ? " selected" : ""}>${escapeHtml(b.label)}</option>`).join("");
-    sel.classList.remove("hidden");
-    sel.addEventListener("change", async () => {
-      const r = await fetch("/api/bots/select", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ slot: Number(sel.value) }),
-      });
-      if (r.ok) location.reload();                         // every number on the page belongs to that bot
-    });
-  } catch (e) { /* the dashboard still works without the switcher */ }
-})();
+    if (res.ok) BOTS = (await res.json()).bots || [];
+  } catch (e) { /* the dashboard still works; names fall back to "Bot 1" */ }
+  applyBots();
+}
 
-// ---------- Connect a channel ----------
+document.getElementById("botFilter").addEventListener("change", () => {
+  currentPage = 1;
+  loadStats();
+  loadSubscribers();
+});
+
+// ---------- Connect a channel (pick a bot, paste the channel ID, press Connect) ----------
 const chModal = document.getElementById("channelModal");
 
 function chShowResult(kind, message, hint) {
@@ -1058,24 +1101,32 @@ function chShowResult(kind, message, hint) {
   box.innerHTML = escapeHtml(message) + (hint ? `<span class="ch-hint">${escapeHtml(hint)}</span>` : "");
 }
 
+function renderChannelList() {
+  const list = document.getElementById("chList");
+  if (!list) return;
+  list.innerHTML = BOTS.map(b => {
+    let state, cls = "";
+    if (!b.has_token) { state = `No token yet. The developer adds ${b.token_env} to .env`; cls = "bad"; }
+    else if (b.channel_id) { state = `${escapeHtml(b.channel_name || "Channel")} (${escapeHtml(b.channel_id)})`; cls = "ok"; }
+    else { state = "No channel connected yet"; }
+    return `<div class="ch-row" data-slot="${b.slot}"><span><b>${escapeHtml(b.label)}</b></span><span class="ch-state ${cls}">${state}</span></div>`;
+  }).join("");
+  list.querySelectorAll(".ch-row").forEach(row => row.addEventListener("click", () => {
+    document.getElementById("chBot").value = row.dataset.slot;
+    document.getElementById("chInput").focus();
+  }));
+}
+
 async function chOpen() {
   document.getElementById("chResult").className = "ch-result hidden";
   document.getElementById("chInput").value = "";
-  document.getElementById("chBot").textContent = "";
-  document.getElementById("chCurrent").textContent = "";
   chModal.classList.remove("hidden");
-  try {
-    const res = await fetch("/api/channel");
-    const d = await res.json();
-    document.getElementById("chBot").textContent = d.bot ? "Bot: " + d.bot : "";
-    document.getElementById("chCurrent").textContent = d.channel_id
-      ? "Currently connected: " + (d.channel_name ? d.channel_name + " (" + d.channel_id + ")" : d.channel_id)
-      : "No channel connected yet.";
-    if (!d.has_token) {
-      chShowResult("err", "No bot token found. Ask the developer to add " + d.token_env + " to the server's .env file.",
-        "The token must go in the .env file, never in the dashboard, for security.");
-    }
-  } catch (e) { /* the Connect button still reports problems */ }
+  await loadBots();                                   // fresh names and channels every time it opens
+  const missing = BOTS.find(b => !b.has_token);
+  if (missing) {
+    chShowResult("err", "No bot token found for " + missing.label + ". Ask the developer to add " + missing.token_env + " to the server's .env file.",
+      "The token must go in the .env file, never in the dashboard, for security.");
+  }
   document.getElementById("chInput").focus();
 }
 
@@ -1084,26 +1135,21 @@ function chClose() { chModal.classList.add("hidden"); }
 async function chConnect() {
   const btn = document.getElementById("chConnectBtn");
   const value = document.getElementById("chInput").value.trim();
+  const bot = Number(document.getElementById("chBot").value);
+  if (!bot) { chShowResult("err", "Pick a bot first."); return; }
   if (!value) { chShowResult("err", "Paste the channel ID first."); return; }
   btn.disabled = true;
   btn.textContent = "Checking...";
   try {
     const res = await fetch("/api/channel/connect", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ channel_id: value }),
+      body: JSON.stringify({ bot, channel_id: value }),
     });
     const d = await res.json();
-    if (d.ok && d.warning) {
-      chShowResult("warn", d.message, d.warning);
-    } else if (d.ok) {
-      chShowResult("ok", d.message);
-    } else {
-      chShowResult("err", d.message || d.error || "Something went wrong.", d.hint);
-    }
-    if (d.ok) {
-      document.getElementById("chCurrent").textContent =
-        "Currently connected: " + d.channel_name + " (" + d.channel_id + ")";
-    }
+    if (d.ok && d.warning) chShowResult("warn", d.message, d.warning);
+    else if (d.ok) chShowResult("ok", d.message);
+    else chShowResult("err", d.message || d.error || "Something went wrong.", d.hint);
+    if (d.ok) await loadBots();                       // the list and the members table pick up the new channel
   } catch (e) {
     chShowResult("err", "Could not reach the dashboard server. Please try again.");
   } finally {
@@ -1116,3 +1162,5 @@ document.getElementById("channelBtn").addEventListener("click", chOpen);
 document.getElementById("chCloseBtn").addEventListener("click", chClose);
 document.getElementById("chConnectBtn").addEventListener("click", chConnect);
 document.getElementById("chInput").addEventListener("keydown", (e) => { if (e.key === "Enter") chConnect(); });
+
+loadBots();

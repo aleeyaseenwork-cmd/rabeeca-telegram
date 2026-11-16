@@ -1,29 +1,30 @@
 """
-Which bot ("slot") the running code is working for.
+Which Telegram bot ("slot") the running code is working for.
 
-One project can run several Telegram bots, each with its OWN completely separate
-data (plans, members, payments, bans, broadcasts, settings, channel). Bot 1 uses
-exactly the database it always has, so nothing existing moves. Bot 2, 3... each get
-their own database next to it (data_2.db for SQLite, "<MONGODB_DB_NAME>_2" for Mongo).
+One dashboard and one database serve up to MAX_SLOTS bots. Every member, plan, payment
+and broadcast is tagged with the bot it belongs to. Your existing data is bot 1.
 
-- The bot process runs for ONE slot: BOT_SLOT=2 python bot/bot.py (default 1).
-- The dashboard serves all slots; the selected slot lives in the login session and
-  is switched per request with set_for_request().
-- Bot tokens live ONLY in the server's .env (BOT_TOKEN_1, BOT_TOKEN_2, ...), never
-  in the dashboard or the database. BOT_TOKEN is still accepted for bot 1.
+- A bot process works for ONE bot (BOT_SLOT=2): everything it reads is that bot's only.
+- The dashboard works for ALL bots (slot ALL = 0): it sees every bot's data together and
+  narrows to one bot only when you pick a bot in a filter, or when it acts for a member
+  (a reminder or a channel invite always goes out through that member's own bot).
+- Payment webhooks switch to the bot the checkout was created for.
+- Bot tokens live ONLY in the server's .env (BOT_TOKEN_1 ... BOT_TOKEN_5), never in the
+  dashboard or the database.
 """
 import os
 import contextvars
 from contextlib import contextmanager
 
-MAX_SLOTS = 9
+ALL = 0          # "no bot filter": every bot's data
+MAX_SLOTS = 5
 
 _current = contextvars.ContextVar("bot_slot", default=None)
-_default = 1
+_default = ALL
 
 
 def set_default(n):
-    """Process-wide default (used by the bot process: BOT_SLOT)."""
+    """Process-wide default: the dashboard uses ALL, a bot process uses its own slot."""
     global _default
     _default = int(n)
 
@@ -34,13 +35,12 @@ def get():
 
 
 def set_for_request(n):
-    """Switch the current request/context to bot `n`."""
     _current.set(int(n))
 
 
 @contextmanager
 def use(n):
-    """Temporarily work on bot `n`: `with slot.use(2): dal.get_stats()`."""
+    """Temporarily work on bot `n` (or ALL): `with slot.use(2): dal.get_stats()`."""
     token = _current.set(int(n))
     try:
         yield
@@ -48,13 +48,15 @@ def use(n):
         _current.reset(token)
 
 
-def token_env_name(n=None):
-    return f"BOT_TOKEN_{n or get()}"
+def token_env_name(n):
+    return f"BOT_TOKEN_{n}"
 
 
-def bot_token(n=None):
-    """The bot token for slot `n` from the environment ('' if missing)."""
-    n = n or get()
+def bot_token(n):
+    """The token of bot `n` from the environment ('' if it isn't configured)."""
+    n = int(n or 0)
+    if n < 1 or n > MAX_SLOTS:
+        return ""
     token = (os.environ.get(f"BOT_TOKEN_{n}") or "").strip()
     if not token and n == 1:
         token = (os.environ.get("BOT_TOKEN") or "").strip()   # the original variable name
@@ -62,5 +64,5 @@ def bot_token(n=None):
 
 
 def configured_slots():
-    """Slot 1 always exists; slots 2..9 exist once BOT_TOKEN_<n> is set in .env."""
+    """Bot 1 always exists; bots 2..5 exist once BOT_TOKEN_<n> is set in .env."""
     return [1] + [n for n in range(2, MAX_SLOTS + 1) if bot_token(n)]

@@ -18,24 +18,29 @@ from pymongo import MongoClient, ReturnDocument
 from database import slot as _slot
 
 _client = None
-_dbs = {}   # one database handle per bot slot
+_db = None
 
 DURATION_DAYS = {"weekly": 7, "monthly": 30, "quarterly": 90, "semiannual": 180, "yearly": 365, "onetime": 36500}
 LIFETIME_EXPIRY = (datetime(2126, 1, 1)).isoformat()
 
 
 def _get_db():
-    """Bot 1 uses MONGODB_DB_NAME exactly as before; bot N uses '<MONGODB_DB_NAME>_N'."""
-    global _client
+    global _client, _db
+    if _db is None:
+        uri = os.environ.get("MONGODB_URI", "mongodb://localhost:27017")
+        db_name = os.environ.get("MONGODB_DB_NAME", "telegram_sub_bot")
+        _client = MongoClient(uri)
+        _db = _client[db_name]
+    return _db
+
+
+def _bot_q(query=None):
+    """Adds the current bot to a query (nothing added in the dashboard's all-bots view)."""
+    q = dict(query or {})
     n = _slot.get()
-    db = _dbs.get(n)
-    if db is None:
-        if _client is None:
-            _client = MongoClient(os.environ.get("MONGODB_URI", "mongodb://localhost:27017"))
-        base = os.environ.get("MONGODB_DB_NAME", "telegram_sub_bot")
-        db = _client[base if n == 1 else f"{base}_{n}"]
-        _dbs[n] = db
-    return db
+    if n:
+        q["bot_slot"] = n
+    return q
 
 
 def _oid(id_str):
@@ -53,7 +58,8 @@ def _dedupe_subscribers(db):
     actually build.
     """
     pipeline = [
-        {"$group": {"_id": "$telegram_user_id", "ids": {"$push": "$_id"}, "count": {"$sum": 1}}},
+        {"$group": {"_id": {"u": "$telegram_user_id", "b": {"$ifNull": ["$bot_slot", 1]}},
+                    "ids": {"$push": "$_id"}, "count": {"$sum": 1}}},
         {"$match": {"count": {"$gt": 1}}},
     ]
     for group in db.subscribers.aggregate(pipeline):
@@ -75,21 +81,26 @@ def init_db():
     db.admins.create_index("telegram_admin_id", unique=True)
     db.bans.create_index("telegram_user_id", unique=True)
     db.broadcasts.create_index("status")
+    db.processed_events.create_index("event_id", unique=True)
+    db.processed_events.delete_many({"created_at": {"$lt": (datetime.utcnow() - timedelta(days=45)).isoformat()}})
+
+    # everything that existed before multi-bot belongs to bot 1
+    for coll in ("subscribers", "payments", "panels", "broadcasts"):
+        db[coll].update_many({"bot_slot": {"$exists": False}}, {"$set": {"bot_slot": 1}})
 
     try:
         _dedupe_subscribers(db)
-        # a prior deploy may have already created a non-unique index on
-        # this field with the same auto-generated name; drop it first or
-        # MongoDB refuses to build the unique version under that name
+        # the old index made telegram_user_id unique on its own, which would stop one person
+        # from joining two bots: replace it with "unique per person PER BOT"
         existing = db.subscribers.index_information()
-        if "telegram_user_id_1" in existing and not existing["telegram_user_id_1"].get("unique"):
+        if "telegram_user_id_1" in existing:
             db.subscribers.drop_index("telegram_user_id_1")
-        db.subscribers.create_index("telegram_user_id", unique=True)
+        db.subscribers.create_index([("telegram_user_id", 1), ("bot_slot", 1)], unique=True)
     except Exception as e:
         # Never let index maintenance crash the app on boot — worst case
         # the unique constraint just isn't enforced yet.
         import logging
-        logging.getLogger(__name__).warning("Could not enforce unique telegram_user_id index: %s", e)
+        logging.getLogger(__name__).warning("Could not enforce unique (telegram_user_id, bot_slot) index: %s", e)
 
     defaults = {
         "dashboard_title": "Subscription Dashboard",
@@ -155,20 +166,20 @@ def set_admin_ids(ids_list):
 def get_stats():
     db = _get_db()
     total_revenue = sum(
-        p.get("amount") or 0 for p in db.payments.find({"status": "successful"}, {"amount": 1})
+        p.get("amount") or 0 for p in db.payments.find(_bot_q({"status": "successful"}), {"amount": 1})
     )
     month_start = datetime.utcnow().replace(day=1).isoformat()
     month_revenue = sum(
         p.get("amount") or 0 for p in db.payments.find(
-            {"status": "successful", "created_at": {"$gte": month_start}}, {"amount": 1}
+            _bot_q({"status": "successful", "created_at": {"$gte": month_start}}), {"amount": 1}
         )
     )
-    active_subs = db.subscribers.count_documents({"status": "active"})
+    active_subs = db.subscribers.count_documents(_bot_q({"status": "active"}))
     soon = (datetime.utcnow() + timedelta(days=3)).isoformat()
-    expiring_soon = db.subscribers.count_documents({
+    expiring_soon = db.subscribers.count_documents(_bot_q({
         "status": "active",
         "expiry_date": {"$lte": soon, "$ne": None},
-    })
+    }))
     return {
         "total_revenue": total_revenue,
         "month_revenue": month_revenue,
@@ -183,6 +194,7 @@ def _serialize_subscriber(db, doc):
     d = dict(doc)
     d["id"] = str(d.pop("_id"))
     d.setdefault("cancelled", 0)  # documents created before this field existed
+    d.setdefault("bot_slot", 1)
     last_payment = db.payments.find_one(
         {"subscriber_id": d["id"]}, sort=[("created_at", -1)]
     )
@@ -193,7 +205,7 @@ def _serialize_subscriber(db, doc):
 
 def get_subscribers(status="", pay_status="", search="", page=1, page_size=30):
     db = _get_db()
-    query = {}
+    query = _bot_q()
     if status:
         query["status"] = status
     if search:
@@ -219,9 +231,17 @@ def get_subscriber(sub_id):
 
 
 def get_subscriber_by_telegram_id(telegram_user_id):
+    """This person's membership in the current bot (in the all-bots view: their first one)."""
     db = _get_db()
-    doc = db.subscribers.find_one({"telegram_user_id": str(telegram_user_id)})
+    doc = db.subscribers.find_one(_bot_q({"telegram_user_id": str(telegram_user_id)}), sort=[("_id", 1)])
     return _serialize_subscriber(db, doc) if doc else None
+
+
+def get_subscribers_by_telegram_id(telegram_user_id):
+    """Every membership this person has (one per bot) within the current scope."""
+    db = _get_db()
+    return [_serialize_subscriber(db, d)
+            for d in db.subscribers.find(_bot_q({"telegram_user_id": str(telegram_user_id)})).sort("_id", 1)]
 
 
 def get_subscriber_by_provider_subscription_id(provider_subscription_id):
@@ -274,7 +294,9 @@ def apply_purchase(telegram_user_id, telegram_username, button_text, duration_ty
     db = _get_db()
     days = custom_days if (duration_type == "custom" and custom_days) else DURATION_DAYS.get(duration_type, 30)
     now = datetime.utcnow()
-    existing = get_subscriber_by_telegram_id(telegram_user_id)
+    bot = _slot.get() or 1      # the same person can be a member of several bots: one document per bot
+    with _slot.use(bot):
+        existing = get_subscriber_by_telegram_id(telegram_user_id)
 
     if duration_type == "onetime":
         new_expiry = LIFETIME_EXPIRY
@@ -286,7 +308,7 @@ def apply_purchase(telegram_user_id, telegram_username, button_text, duration_ty
 
     if existing:
         db.subscribers.update_one(
-            {"telegram_user_id": str(telegram_user_id)},
+            {"telegram_user_id": str(telegram_user_id), "bot_slot": bot},
             {
                 "$set": {
                     "telegram_username": telegram_username or "",
@@ -312,7 +334,7 @@ def apply_purchase(telegram_user_id, telegram_username, button_text, duration_ty
             "price": price, "currency": "USD", "status": "active", "auto_renew": 1 if provider_subscription_id else 0, "cancelled": 0,
             "provider_subscription_id": provider_subscription_id,
             "start_date": now.isoformat(), "expiry_date": new_expiry, "provider": provider,
-            "purchase_count": 1, "link_sent": 0, "created_at": now.isoformat(),
+            "purchase_count": 1, "link_sent": 0, "created_at": now.isoformat(), "bot_slot": bot,
         })
         return str(res.inserted_id)
 
@@ -332,29 +354,31 @@ def _serialize_panel(doc):
 
 def get_panels():
     db = _get_db()
-    return [_serialize_panel(d) for d in db.panels.find({}).sort("created_at", -1)]
+    return [_serialize_panel(d) for d in db.panels.find(_bot_q()).sort("created_at", -1)]
 
 
 def get_active_panel():
+    """The plans this bot shows (each bot has its own active panel)."""
     db = _get_db()
-    doc = db.panels.find_one({"active": 1}, sort=[("created_at", -1)])
+    doc = db.panels.find_one(_bot_q({"active": 1}), sort=[("created_at", -1)])
     return _serialize_panel(doc) if doc else None
 
 
-def create_panel(name, message_text, buttons):
+def create_panel(name, message_text, buttons, bot_slot=None):
     db = _get_db()
     db.panels.insert_one({
         "name": name, "message_text": message_text, "buttons": buttons,
         "active": 1, "created_at": datetime.utcnow().isoformat(),
+        "bot_slot": int(bot_slot or _slot.get() or 1),
     })
 
 
-def update_panel(panel_id, name, message_text, buttons, active=1):
+def update_panel(panel_id, name, message_text, buttons, active=1, bot_slot=None):
     db = _get_db()
-    db.panels.update_one(
-        {"_id": _oid(panel_id)},
-        {"$set": {"name": name, "message_text": message_text, "buttons": buttons, "active": active}},
-    )
+    fields = {"name": name, "message_text": message_text, "buttons": buttons, "active": active}
+    if bot_slot:
+        fields["bot_slot"] = int(bot_slot)
+    db.panels.update_one({"_id": _oid(panel_id)}, {"$set": fields})
 
 
 def delete_panel(panel_id):
@@ -364,12 +388,21 @@ def delete_panel(panel_id):
 
 # -------------------------------------------------------------- payments --
 
+def _payment_bot(db, subscriber_id):
+    """A payment belongs to its member's bot (falling back to the current bot)."""
+    if subscriber_id:
+        doc = db.subscribers.find_one({"_id": _oid(subscriber_id)}, {"bot_slot": 1})
+        if doc:
+            return doc.get("bot_slot", 1)
+    return _slot.get() or 1
+
+
 def record_payment_success(telegram_user_id, amount, provider, provider_ref, subscriber_id=None):
     db = _get_db()
     db.payments.insert_one({
         "subscriber_id": subscriber_id, "telegram_user_id": telegram_user_id, "amount": amount,
         "status": "successful", "provider": provider, "provider_ref": provider_ref,
-        "created_at": datetime.utcnow().isoformat(),
+        "created_at": datetime.utcnow().isoformat(), "bot_slot": _payment_bot(db, subscriber_id),
     })
 
 
@@ -378,7 +411,7 @@ def record_payment_failed(telegram_user_id, provider, failure_reason, subscriber
     db.payments.insert_one({
         "subscriber_id": subscriber_id, "telegram_user_id": telegram_user_id,
         "status": "failed", "failure_reason": failure_reason, "provider": provider,
-        "created_at": datetime.utcnow().isoformat(),
+        "created_at": datetime.utcnow().isoformat(), "bot_slot": _payment_bot(db, subscriber_id),
     })
 
 
@@ -388,19 +421,19 @@ def get_expiring_subscribers(reminder_days):
     db = _get_db()
     soon = (datetime.utcnow() + timedelta(days=reminder_days)).isoformat()
     now = datetime.utcnow().isoformat()
-    docs = db.subscribers.find({
+    docs = db.subscribers.find(_bot_q({
         "status": "active",
         # remind everyone EXCEPT live auto-renewers (auto_renew == 1 and not cancelled)
         "$or": [{"auto_renew": {"$ne": 1}}, {"cancelled": 1}],
         "expiry_date": {"$lte": soon, "$gt": now},
-    })
+    }))
     return [{**d, "id": str(d["_id"])} for d in docs]
 
 
 def get_expired_subscribers():
     db = _get_db()
     now = datetime.utcnow().isoformat()
-    docs = db.subscribers.find({"status": "active", "expiry_date": {"$lte": now}})
+    docs = db.subscribers.find(_bot_q({"status": "active", "expiry_date": {"$lte": now}}))
     return [{**d, "id": str(d["_id"])} for d in docs]
 
 
@@ -442,10 +475,10 @@ def unban_user(telegram_user_id):
 def get_revenue_for_range(start_date, end_date):
     """start_date/end_date are ISO date strings (YYYY-MM-DD); end is exclusive here, callers add a day."""
     db = _get_db()
-    docs = list(db.payments.find({
+    docs = list(db.payments.find(_bot_q({
         "status": "successful",
         "created_at": {"$gte": start_date, "$lt": end_date},
-    }, {"amount": 1}))
+    }), {"amount": 1}))
     return {"revenue": sum(d.get("amount") or 0 for d in docs), "count": len(docs)}
 
 
@@ -454,10 +487,10 @@ def get_payments_for_range(start_date, end_date):
     subscriber's username/plan joined in where it can be found (by subscriber_id,
     falling back to the Telegram ID). Same date semantics as get_revenue_for_range."""
     db = _get_db()
-    pays = list(db.payments.find({
+    pays = list(db.payments.find(_bot_q({
         "status": "successful",
         "created_at": {"$gte": start_date, "$lt": end_date},
-    }).sort("created_at", -1))
+    })).sort("created_at", -1))
 
     sub_oids = {_oid(p["subscriber_id"]) for p in pays if p.get("subscriber_id")}
     tg_ids = {str(p["telegram_user_id"]) for p in pays if p.get("telegram_user_id") is not None}
@@ -467,11 +500,12 @@ def get_payments_for_range(start_date, end_date):
             by_id[str(sdoc["_id"])] = sdoc
     if tg_ids:
         for sdoc in db.subscribers.find({"telegram_user_id": {"$in": list(tg_ids)}}):
-            by_tg[str(sdoc["telegram_user_id"])] = sdoc
+            by_tg[(str(sdoc["telegram_user_id"]), sdoc.get("bot_slot", 1))] = sdoc
 
     out = []
     for p in pays:
-        sdoc = by_id.get(str(p.get("subscriber_id"))) or by_tg.get(str(p.get("telegram_user_id"))) or {}
+        sdoc = (by_id.get(str(p.get("subscriber_id")))
+                or by_tg.get((str(p.get("telegram_user_id")), p.get("bot_slot", 1))) or {})
         out.append({
             "id": str(p["_id"]),
             "created_at": p.get("created_at"),
@@ -481,6 +515,7 @@ def get_payments_for_range(start_date, end_date):
             "amount": p.get("amount") or 0,
             "currency": p.get("currency") or sdoc.get("currency") or "USD",
             "provider": p.get("provider") or "",
+            "bot_slot": p.get("bot_slot", 1),
         })
     return out
 
@@ -505,7 +540,7 @@ def get_broadcast_recipients(audience):
     now = _now_iso()
     banned = [b["telegram_user_id"] for b in db.bans.find({}, {"telegram_user_id": 1})]
     active_q = {"status": "active", "$or": [{"expiry_date": None}, {"expiry_date": {"$gt": now}}]}
-    query = {"telegram_user_id": {"$nin": banned}}
+    query = _bot_q({"telegram_user_id": {"$nin": banned}})
     if audience == "active":
         query.update(active_q)
     elif audience == "expired":
@@ -515,15 +550,16 @@ def get_broadcast_recipients(audience):
     return sorted(i for i in ids if str(i).lstrip("-").isdigit())
 
 
-def create_broadcast(message_text, media_type, media_file, media_name, audience, scheduled_at):
-    """scheduled_at: naive-UTC ISO string. Returns the new broadcast id (str)."""
+def create_broadcast(message_text, media_type, media_file, media_name, audience, scheduled_at, bot_slot=None):
+    """scheduled_at: naive-UTC ISO string. The broadcast is sent by (and to the members of)
+    one bot. Returns the new broadcast id (str)."""
     db = _get_db()
     res = db.broadcasts.insert_one({
         "message_text": message_text or "", "media_type": media_type, "media_file": media_file,
         "media_name": media_name, "audience": audience, "status": "scheduled",
         "scheduled_at": scheduled_at, "started_at": None, "finished_at": None,
         "total": 0, "sent_count": 0, "failed_count": 0, "error": None,
-        "created_at": _now_iso(),
+        "created_at": _now_iso(), "bot_slot": int(bot_slot or _slot.get() or 1),
     })
     return str(res.inserted_id)
 
@@ -537,7 +573,7 @@ def get_broadcast(broadcast_id):
 def get_broadcasts(limit=30):
     """Newest first."""
     db = _get_db()
-    return [_broadcast_dict(d) for d in db.broadcasts.find({}).sort("_id", -1).limit(int(limit))]
+    return [_broadcast_dict(d) for d in db.broadcasts.find(_bot_q()).sort("_id", -1).limit(int(limit))]
 
 
 def cancel_broadcast(broadcast_id):
@@ -557,7 +593,7 @@ def claim_due_broadcast():
     db = _get_db()
     now = _now_iso()
     doc = db.broadcasts.find_one_and_update(
-        {"status": "scheduled", "scheduled_at": {"$lte": now}},
+        _bot_q({"status": "scheduled", "scheduled_at": {"$lte": now}}),
         {"$set": {"status": "sending", "started_at": now}},
         sort=[("scheduled_at", 1), ("_id", 1)],
         return_document=ReturnDocument.AFTER,
@@ -587,11 +623,26 @@ def interrupt_stuck_broadcasts():
     'interrupted' instead of resuming, so it can never go out a second time."""
     db = _get_db()
     res = db.broadcasts.update_many(
-        {"status": "sending"},
+        _bot_q({"status": "sending"}),
         {"$set": {"status": "interrupted", "finished_at": _now_iso(),
                   "error": "Bot restarted while this was sending; it was not resumed."}},
     )
     return res.modified_count
+
+
+def claim_event(event_id):
+    """True the first time a payment-provider event id is seen, False for every retry/replay."""
+    from pymongo.errors import DuplicateKeyError
+    try:
+        _get_db().processed_events.insert_one({"event_id": str(event_id), "created_at": _now_iso()})
+        return True
+    except DuplicateKeyError:
+        return False
+
+
+def release_event(event_id):
+    """Forget an event (used when handling it failed, so the provider's retry is accepted)."""
+    _get_db().processed_events.delete_one({"event_id": str(event_id)})
 
 
 def get_dev_table(table_name):

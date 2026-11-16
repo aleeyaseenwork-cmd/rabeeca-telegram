@@ -9,6 +9,20 @@ Everything below assumes basic command line use. If you're not comfortable with 
 
 ---
 
+## Quick start with Docker (recommended)
+
+1. Copy `.env.example` to `.env` and fill in the five required lines: `DASHBOARD_PASSWORD` (10+ characters), `DASHBOARD_URL`, `BOT_TOKEN_1`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`.
+2. Run `docker compose up -d --build`. The dashboard is on port 5000 and every bot with a `BOT_TOKEN_<n>` (1 to 5) starts automatically. Your data lives in the `sub_bot_data` volume, so it survives updates and restarts.
+3. Want automatic HTTPS? Set `DOMAIN=your.domain` in `.env`, point the domain's DNS at the server, then run `docker compose --profile https up -d --build`.
+4. Open the dashboard, log in, press **Connect a channel**, pick a bot (shown by its real @name), paste the channel ID and press **Connect**. No channel ID is needed in `.env` any more.
+5. In Stripe, set the webhook URL to `<DASHBOARD_URL>/webhook/stripe` and copy its signing secret into `STRIPE_WEBHOOK_SECRET`. Without it every payment notification is refused (this is what stops fake payments).
+
+Several bots: add `BOT_TOKEN_2`, `BOT_TOKEN_3`... to `.env` and restart. All bots share one dashboard, one members table (with a Bot / Channel column) and the same payment accounts. On hosting platforms that take plain environment variables, set the same variables there instead of using a `.env` file. Update by pulling the new code and running `docker compose up -d --build` again; the database is upgraded automatically (a backup `data.db.before-multibot.bak` is written first).
+
+The sections below describe running without Docker (still supported). In that mode use `BOT_TOKEN_1` (the old `BOT_TOKEN` still works for bot 1), start the dashboard with `python app/app.py` and each bot with `BOT_SLOT=<n> python bot/bot.py`. `SECRET_KEY` and `GROUP_CHAT_ID` are no longer needed (the secret key is generated and stored automatically; the channel is connected from the dashboard).
+
+---
+
 ## 1. What you need before starting
 
 - A VPS (Ubuntu 22.04+ is easiest) or any machine that can stay online
@@ -39,9 +53,9 @@ nano .env
 
 Fill in `.env`:
 - `DASHBOARD_PASSWORD` — the password to log into the dashboard
-- `SECRET_KEY` — any random string (used to secure the login session)
-- `BOT_TOKEN` — from BotFather
-- `GROUP_CHAT_ID` — your group's ID (add [@userinfobot](https://t.me/userinfobot) to the group briefly to find it, or forward a group message to it)
+- `DASHBOARD_PASSWORD` and `DASHBOARD_URL` (see `.env.example`). `SECRET_KEY` is no longer needed.
+- `BOT_TOKEN_1` — from BotFather (`BOT_TOKEN_2`... for more bots)
+- Channel: connect it from the dashboard with **Connect a channel** (no env variable).
 - `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` — from your Stripe dashboard, test mode keys first
 
 ---
@@ -188,7 +202,7 @@ How it works: `build_checkout_link()` in `bot/bot.py` builds a signed redirect t
 - **Banned** (header) — ban by Telegram ID, not username, so renaming doesn't get around it. Banned IDs can't use the bot or buy; banning also cancels their subscription and can remove them from the channel immediately. You can also ban straight from a subscriber's ⋮ menu.
 - **Revenue by date range** — pick any two dates (or This month / Last month / Last 30 days) to see revenue and payment count for just that window.
 - **Remind expiring** (Subscribers toolbar) — sends one reminder message to everyone whose plan ends within your "reminder days" window. **Send reminder now** in a row's ⋮ menu does it for one person.
-- **Settings → Telegram group / channel ID** — set which channel the bot manages yourself, no redeploy. Add the bot to the channel as an admin with *Invite users* and *Ban users*, then paste the channel ID (looks like `-100…`). The `GROUP_CHAT_ID` env var is now only a fallback.
+- **Connect a channel** (header button) — pick a bot by its real name, paste the channel ID and press Connect. Add the bot to the channel as an admin with *Invite users* and *Ban users* first. An old `GROUP_CHAT_ID` value is imported once automatically.
 - **Settings → Bot link for your website** — a `https://t.me/<yourbot>` link. Put it on the site; clicking it opens Telegram and starts the bot.
 - **Currency** — changing the symbol (e.g. `$` → `€`) now also relabels the plan buttons and switches the real billing currency at Stripe/CardBilling. Supported: `$ € £ CHF CA$ A$`; anything else bills in USD.
 

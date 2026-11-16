@@ -1,0 +1,34 @@
+# Start everything:   docker compose up -d --build
+# Stop:               docker compose down            (your data is kept in the "app_data" volume)
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # Reachable on the server's port 5000. Behind a reverse proxy / the "https" profile below,
+      # change this to "127.0.0.1:5000:5000" so only the proxy can reach it.
+      - "5000:5000"
+    volumes:
+      - app_data:/data
+
+  # OPTIONAL automatic HTTPS. Set DOMAIN=dashboard.example.com in .env (and point that name at this
+  # server), set DASHBOARD_URL=https://dashboard.example.com, then:  docker compose --profile https up -d
+  caddy:
+    image: caddy:2
+    profiles: ["https"]
+    restart: unless-stopped
+    environment:
+      - DOMAIN=${DOMAIN:-}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - app
+
+volumes:
+  app_data:
+  caddy_data:
