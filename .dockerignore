@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+database/google_service_account.json
 *.json.key
 database/*.db
 database/*.db-*

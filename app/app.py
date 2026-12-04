@@ -33,6 +33,7 @@ load_dotenv()
 
 from database import dal
 from database import slot
+from database import managed
 from database import logsafe
 
 logsafe.install()           # no bot tokens / API keys in the logs, ever
@@ -213,8 +214,9 @@ def _login_succeeded(ip):
 
 
 def _bot_token(n=None):
-    """Token of bot `n` (default: the bot we're currently working for). It is read from the
-    server's .env only (BOT_TOKEN_1 ... BOT_TOKEN_5), never stored in the dashboard/database."""
+    """Token of bot `n` (default: the bot we're currently working for). It comes from the server's
+    environment (BOT_TOKEN_1 ... BOT_TOKEN_5) or, for a bot made from the dashboard, from Telegram
+    through MANAGER_BOT_TOKEN. It is never stored in the dashboard/database."""
     return slot.bot_token(n if n is not None else slot.get())
 
 
@@ -1172,18 +1174,49 @@ def _notify_and_invite(telegram_user_id):
 @app.route("/api/bots")
 @login_required
 def api_bots():
-    """The bots configured in .env (BOT_TOKEN_1 ... BOT_TOKEN_5) with their real names (fetched
-    from Telegram with each token) and the channel each one is connected to."""
+    """The bots that exist (BOT_TOKEN_1 ... BOT_TOKEN_5 in the environment, plus bots created from the
+    dashboard) with their real names (fetched from Telegram) and the channel each one is connected to.
+    Also says whether bots can be created from the dashboard and lists requests waiting for the
+    owner's confirmation in Telegram."""
+    can_create = managed.enabled()
+    slots = slot.configured_slots()
+    if can_create:                     # with dashboard bot creation, show only bots that actually exist
+        slots = [n for n in slots if slot.has_token(n)]
     bots = []
-    for n in slot.configured_slots():
+    reg = managed.registry()
+    for n in slots:
         info = _bot_info(n) or {"username": "", "name": ""}
         channel = dal.get_channel(n)
         bots.append({
             "slot": n, "username": info["username"], "name": info["name"], "label": _bot_label(n),
-            "has_token": bool(slot.bot_token(n)), "token_env": slot.token_env_name(n),
+            "has_token": slot.has_token(n), "token_env": slot.token_env_name(n),
+            "managed": n in reg,
             "channel_id": channel["id"], "channel_name": channel["title"],
         })
-    return jsonify({"bots": bots})
+    waiting = []
+    if can_create:
+        waiting = [{"username": v["username"], "name": v["name"], "slot": v["slot"]} for v in managed.pending().values()]
+    return jsonify({"bots": bots, "can_create": can_create, "pending": waiting,
+                    "free_slots": max(0, slot.MAX_SLOTS - len(managed.used_slots())) if can_create else 0})
+
+
+@app.route("/api/bots/create", methods=["POST"])
+@login_required
+def api_bots_create():
+    """Step 1 of creating a bot from the dashboard: checks the name/username and returns the Telegram
+    link the owner opens to confirm. Telegram then creates the bot and the manager process registers it."""
+    data = request.get_json(force=True, silent=True) or {}
+    if not managed.enabled():
+        return jsonify({"ok": False, "status": "manager_disabled",
+                        "message": "Creating bots from the dashboard is not switched on. The developer adds "
+                                   "MANAGER_BOT_TOKEN to the server's .env file (see the README), then restarts."})
+    try:
+        req = managed.request_bot(data.get("name"), data.get("username"))
+    except managed.ManagedError as e:
+        return jsonify({"ok": False, "status": "invalid", "message": str(e)})
+    return jsonify({"ok": True, "status": "waiting", "slot": req["slot"], "username": req["username"],
+                    "name": req["name"], "link": req["link"],
+                    "message": "Open the link and press confirm in Telegram. This page updates by itself."})
 
 
 # ---------------------------------------------------- api: connect channel --
@@ -1269,10 +1302,16 @@ def api_channel_connect():
     except (TypeError, ValueError):
         n = 0
     if n not in slot.configured_slots():
+        if managed.enabled() and not any(slot.has_token(k) for k in slot.configured_slots()):
+            return jsonify({"ok": False, "status": "no_bot", "message": "First create at least one bot to do that.",
+                            "hint": "Press \"Create a bot\" at the top of the dashboard."})
         return jsonify({"ok": False, "status": "invalid_bot", "message": "Pick a bot first."})
 
     env_name = slot.token_env_name(n)
     token = _bot_token(n)
+    if not token and managed.enabled() and not any(slot.has_token(k) for k in slot.configured_slots()):
+        return jsonify({"ok": False, "status": "no_bot", "message": "First create at least one bot to do that.",
+                        "hint": "Press \"Create a bot\" at the top of the dashboard."})
     if not token:
         return jsonify({
             "ok": False, "status": "no_token",

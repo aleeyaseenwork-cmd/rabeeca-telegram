@@ -1044,6 +1044,7 @@ document.getElementById("bcSendBtn").addEventListener("click", async () => {
 
 // ---------- bots (real names come from Telegram, using the tokens in the server's .env) ----------
 let BOTS = [];
+let BOT_META = { can_create: false, pending: [] };
 
 function botByslot(n) { return BOTS.find(b => b.slot === Number(n)); }
 function botLabel(n) { const b = botByslot(n); return b ? b.label : "Bot " + n; }
@@ -1057,10 +1058,11 @@ function currentBotFilter() { return document.getElementById("botFilter").value 
 function botQuery(prefix) { const f = currentBotFilter(); return f ? prefix + "bot=" + encodeURIComponent(f) : ""; }
 function bcBotValue() { return BOTS.length > 1 ? document.getElementById("bcBot").value : "1"; }
 
-function fillBotSelect(select, withAll) {
+function fillBotSelect(select, withAll, onlyReady) {
   const keep = select.value;
+  const list = onlyReady ? BOTS.filter(b => b.has_token) : BOTS;     // only bots that exist can get a channel
   select.innerHTML = (withAll ? '<option value="">All bots</option>' : "") +
-    BOTS.map(b => `<option value="${b.slot}">${escapeHtml(b.label)}</option>`).join("");
+    list.map(b => `<option value="${b.slot}">${escapeHtml(b.label)}</option>`).join("");
   if ([...select.options].some(o => o.value === keep)) select.value = keep;
 }
 
@@ -1073,7 +1075,8 @@ function applyBots() {
   fillBotSelect(document.getElementById("botFilter"), true);
   fillBotSelect(document.getElementById("panelBot"), false);
   fillBotSelect(document.getElementById("bcBot"), false);
-  fillBotSelect(document.getElementById("chBot"), false);
+  fillBotSelect(document.getElementById("chBot"), false, true);
+  document.getElementById("createBotBtn").classList.toggle("hidden", !BOT_META.can_create);
   if (allSubscriberRows.length) renderSubsTable(allSubscriberRows);   // names arrive after the first draw
   renderChannelList();
 }
@@ -1081,7 +1084,11 @@ function applyBots() {
 async function loadBots() {
   try {
     const res = await fetch("/api/bots");
-    if (res.ok) BOTS = (await res.json()).bots || [];
+    if (res.ok) {
+      const d = await res.json();
+      BOTS = d.bots || [];
+      BOT_META = { can_create: !!d.can_create, pending: d.pending || [] };
+    }
   } catch (e) { /* the dashboard still works; names fall back to "Bot 1" */ }
   applyBots();
 }
@@ -1123,7 +1130,9 @@ async function chOpen() {
   chModal.classList.remove("hidden");
   await loadBots();                                   // fresh names and channels every time it opens
   const missing = BOTS.find(b => !b.has_token);
-  if (missing) {
+  if (BOT_META.can_create && !BOTS.some(b => b.has_token)) {
+    chShowResult("err", "First create at least one bot to do that.", 'Press "Create a bot" at the top of the dashboard.');
+  } else if (missing) {
     chShowResult("err", "No bot token found for " + missing.label + ". Ask the developer to add " + missing.token_env + " to the server's .env file.",
       "The token must go in the .env file, never in the dashboard, for security.");
   }
@@ -1162,5 +1171,82 @@ document.getElementById("channelBtn").addEventListener("click", chOpen);
 document.getElementById("chCloseBtn").addEventListener("click", chClose);
 document.getElementById("chConnectBtn").addEventListener("click", chConnect);
 document.getElementById("chInput").addEventListener("keydown", (e) => { if (e.key === "Enter") chConnect(); });
+
+// ---------- Create a bot (name + username, confirm once in Telegram, the token is handled automatically) ----------
+const cbModal = document.getElementById("botModal");
+let cbWatch = null;
+
+function cbShowResult(kind, message) {
+  const box = document.getElementById("cbResult");
+  box.className = "ch-result " + (kind === "ok" ? "ch-ok" : kind === "warn" ? "ch-warn" : "ch-err");
+  box.textContent = message;
+}
+
+function cbStopWatching() { if (cbWatch) { clearInterval(cbWatch); cbWatch = null; } }
+
+function cbOpen() {
+  cbStopWatching();
+  document.getElementById("cbResult").className = "ch-result hidden";
+  document.getElementById("cbLinkRow").classList.add("hidden");
+  document.getElementById("cbName").value = "";
+  document.getElementById("cbUsername").value = "";
+  cbModal.classList.remove("hidden");
+  document.getElementById("cbName").focus();
+}
+
+function cbClose() { cbStopWatching(); cbModal.classList.add("hidden"); }
+
+function cbWatchFor(username) {
+  cbStopWatching();
+  const started = Date.now();
+  cbWatch = setInterval(async () => {
+    await loadBots();
+    const made = BOTS.find(b => (b.username || "").toLowerCase() === username.toLowerCase());
+    if (made) {
+      cbStopWatching();
+      document.getElementById("cbLinkRow").classList.add("hidden");
+      cbShowResult("ok", "Bot @" + made.username + " is created and ready. Now press Connect a channel and pick it.");
+    } else if (Date.now() - started > 30 * 60 * 1000) {
+      cbStopWatching();
+      cbShowResult("warn", "Still waiting. If you did not confirm in Telegram, press Create again to get a fresh link.");
+    }
+  }, 3000);
+}
+
+async function cbCreate() {
+  const btn = document.getElementById("cbCreateBtn");
+  const name = document.getElementById("cbName").value.trim();
+  const username = document.getElementById("cbUsername").value.trim();
+  if (!name) { cbShowResult("err", "Type the bot's name first."); return; }
+  if (!username) { cbShowResult("err", "Type the bot's username first."); return; }
+  btn.disabled = true;
+  btn.textContent = "Checking...";
+  try {
+    const res = await fetch("/api/bots/create", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, username }),
+    });
+    const d = await res.json();
+    if (d.ok) {
+      document.getElementById("cbLink").href = d.link;
+      document.getElementById("cbLinkRow").classList.remove("hidden");
+      cbShowResult("warn", d.message);
+      cbWatchFor(d.username);
+    } else {
+      document.getElementById("cbLinkRow").classList.add("hidden");
+      cbShowResult("err", d.message || d.error || "Something went wrong.");
+    }
+  } catch (e) {
+    cbShowResult("err", "Could not reach the dashboard server. Please try again.");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Create";
+  }
+}
+
+document.getElementById("createBotBtn").addEventListener("click", cbOpen);
+document.getElementById("cbCloseBtn").addEventListener("click", cbClose);
+document.getElementById("cbCreateBtn").addEventListener("click", cbCreate);
+document.getElementById("cbUsername").addEventListener("keydown", (e) => { if (e.key === "Enter") cbCreate(); });
 
 loadBots();

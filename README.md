@@ -19,6 +19,16 @@ Everything below assumes basic command line use. If you're not comfortable with 
 
 Several bots: add `BOT_TOKEN_2`, `BOT_TOKEN_3`... to `.env` and restart. All bots share one dashboard, one members table (with a Bot / Channel column) and the same payment accounts. On hosting platforms that take plain environment variables, set the same variables there instead of using a `.env` file. Update by pulling the new code and running `docker compose up -d --build` again; the database is upgraded automatically (a backup `data.db.before-multibot.bak` is written first).
 
+### Creating bots from the dashboard (optional)
+
+Instead of copying a token for every bot, you can create bots in the dashboard:
+
+1. **One time:** in @BotFather create one extra bot to be the "manager" (not one of your real bots). Open BotFather's Mini App, open that bot's settings and switch on *Bot Management Mode*. Put its token in `MANAGER_BOT_TOKEN` and restart.
+2. Press **Create a bot**, type the bot's name and username (the username must end with `bot`), press Create, then open the Telegram link and press confirm **once**. The dashboard shows when the bot is ready and it starts automatically (no restart).
+3. Press **Connect a channel**, pick the bot by its name, paste the channel ID, press Connect. If no bot exists yet, the dashboard says "First create at least one bot".
+
+Security: the token of a created bot is never stored in the database or on disk. It is fetched from Telegram with `MANAGER_BOT_TOKEN` whenever it is needed and kept only in memory, so `MANAGER_BOT_TOKEN` is the one secret to protect. Only a bot whose username was requested from the dashboard in the last 30 minutes is accepted; anything else is ignored. Telegram's own limit on how many bots one account can own still applies, and the app supports up to 5 bots. Bots set by hand with `BOT_TOKEN_<n>` keep working next to created ones.
+
 The sections below describe running without Docker (still supported). In that mode use `BOT_TOKEN_1` (the old `BOT_TOKEN` still works for bot 1), start the dashboard with `python app/app.py` and each bot with `BOT_SLOT=<n> python bot/bot.py`. `SECRET_KEY` and `GROUP_CHAT_ID` are no longer needed (the secret key is generated and stored automatically; the channel is connected from the dashboard).
 
 ---

@@ -687,7 +687,7 @@ async def _post_init(application):
 
 def main():
     if not BOT_TOKEN:
-        print(f"{slot.token_env_name(BOT_SLOT)} is missing from .env. Add the bot token there (never in the dashboard) and restart. See README setup steps.")
+        print(f"No token for bot {BOT_SLOT}. Add {slot.token_env_name(BOT_SLOT)} to .env (never in the dashboard), or create the bot with \"Create a bot\" in the dashboard (needs MANAGER_BOT_TOKEN). See README setup steps.")
         return
 
     app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()

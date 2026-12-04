@@ -3,7 +3,9 @@
 Starts everything the app needs inside ONE container (or on one server):
 
   * the dashboard (gunicorn), and
-  * one Telegram bot process for every BOT_TOKEN_<n> that is set.
+  * one Telegram bot process for every BOT_TOKEN_<n> that is set, and for every bot created from
+    the dashboard (new ones start within a few seconds, no restart), and
+  * the "manager" process (only when MANAGER_BOT_TOKEN is set) that notices newly created bots.
 
 Add a token to the environment, restart, and that bot is running: nothing else to configure.
 If a bot crashes it is restarted automatically. If the dashboard stops, everything stops so
@@ -36,8 +38,10 @@ def plan():
         {},
     )]
     for n in slot.configured_slots():
-        if slot.bot_token(n):
+        if slot.has_token(n):
             processes.append((f"bot-{n}", [sys.executable, os.path.join(ROOT, "bot", "bot.py")], {"BOT_SLOT": str(n)}))
+    if (os.environ.get("MANAGER_BOT_TOKEN") or "").strip():
+        processes.append(("manager", [sys.executable, os.path.join(ROOT, "bot", "manager.py")], {}))
     return processes
 
 
@@ -70,9 +74,20 @@ def main():
         print(f"[supervisor] started {name}", flush=True)
 
     exit_code = 0
+    last_scan = time.time()
     while not stopping:
         time.sleep(1)
-        for name, info in running.items():
+        if time.time() - last_scan >= 5:                 # a bot created from the dashboard starts here
+            last_scan = time.time()
+            try:
+                for name, cmd, extra in plan():
+                    if name not in running:
+                        running[name] = {"proc": start(name, cmd, extra), "spec": (cmd, extra), "started": time.time(),
+                                         "delay": 2, "restart_at": None}
+                        print(f"[supervisor] started {name}", flush=True)
+            except Exception as e:
+                print(f"[supervisor] could not check for new bots: {e}", flush=True)
+        for name, info in list(running.items()):
             proc = info["proc"]
             if proc is not None and proc.poll() is not None:
                 if name == "dashboard":
