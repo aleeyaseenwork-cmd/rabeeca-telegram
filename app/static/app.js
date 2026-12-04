@@ -1044,7 +1044,7 @@ document.getElementById("bcSendBtn").addEventListener("click", async () => {
 
 // ---------- bots (real names come from Telegram, using the tokens in the server's .env) ----------
 let BOTS = [];
-let BOT_META = { can_create: false, pending: [] };
+let BOT_META = { can_create: false, pending: [], unclaimed: [], manager: null };
 
 function botByslot(n) { return BOTS.find(b => b.slot === Number(n)); }
 function botLabel(n) { const b = botByslot(n); return b ? b.label : "Bot " + n; }
@@ -1087,7 +1087,7 @@ async function loadBots() {
     if (res.ok) {
       const d = await res.json();
       BOTS = d.bots || [];
-      BOT_META = { can_create: !!d.can_create, pending: d.pending || [] };
+      BOT_META = { can_create: !!d.can_create, pending: d.pending || [], unclaimed: d.unclaimed || [], manager: d.manager || null };
     }
   } catch (e) { /* the dashboard still works; names fall back to "Bot 1" */ }
   applyBots();
@@ -1184,7 +1184,46 @@ function cbShowResult(kind, message) {
 
 function cbStopWatching() { if (cbWatch) { clearInterval(cbWatch); cbWatch = null; } }
 
-function cbOpen() {
+function cbManagerProblem() {
+  const m = BOT_META.manager;
+  if (!BOT_META.can_create || !m) return "";
+  if (!m.alive) return "The bot manager is not running yet. Wait a minute and reopen this window; if it stays like this, the developer must check MANAGER_BOT_TOKEN and the server logs.";
+  if (!m.ok) return "The bot manager has a problem: " + (m.err || "unknown") + ". The developer must check MANAGER_BOT_TOKEN (and that Bot Management Mode is on for that bot).";
+  return "";
+}
+
+// A bot was created, but with another username than the one typed here (changed on Telegram's screen): ask the owner.
+function cbRenderClaims() {
+  const box = document.getElementById("cbClaim");
+  box.innerHTML = "";
+  if (!BOT_META.unclaimed.length) { box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  BOT_META.unclaimed.forEach(u => {
+    const row = document.createElement("div");
+    row.className = "ch-row";
+    const text = document.createElement("span");
+    text.textContent = "A new bot @" + u.username + " was just created. Is it yours?";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Yes, use it";
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/bots/claim", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ bot_id: u.bot_id }) });
+        const d = await res.json();
+        cbShowResult(d.ok ? "ok" : "err", d.message || "Something went wrong.");
+        if (d.ok) { cbStopWatching(); document.getElementById("cbLinkRow").classList.add("hidden"); }
+        await loadBots();
+        cbRenderClaims();
+      } catch (e) { cbShowResult("err", "Could not reach the dashboard server. Please try again."); btn.disabled = false; }
+    });
+    row.appendChild(text);
+    row.appendChild(btn);
+    box.appendChild(row);
+  });
+}
+
+async function cbOpen() {
   cbStopWatching();
   document.getElementById("cbResult").className = "ch-result hidden";
   document.getElementById("cbLinkRow").classList.add("hidden");
@@ -1192,6 +1231,14 @@ function cbOpen() {
   document.getElementById("cbUsername").value = "";
   cbModal.classList.remove("hidden");
   document.getElementById("cbName").focus();
+  await loadBots();                                   // fresh manager status and any request still waiting
+  const problem = cbManagerProblem();
+  if (problem) cbShowResult("err", problem);
+  else if (BOT_META.pending.length) {                 // page was reloaded while waiting for the Telegram confirmation
+    cbShowResult("warn", "Still waiting for you to confirm @" + BOT_META.pending[0].username + " in Telegram. Open the link again, or create it again below.");
+    cbWatchFor(BOT_META.pending[0].username);
+  }
+  cbRenderClaims();
 }
 
 function cbClose() { cbStopWatching(); cbModal.classList.add("hidden"); }
@@ -1201,6 +1248,7 @@ function cbWatchFor(username) {
   const started = Date.now();
   cbWatch = setInterval(async () => {
     await loadBots();
+    cbRenderClaims();
     const made = BOTS.find(b => (b.username || "").toLowerCase() === username.toLowerCase());
     if (made) {
       cbStopWatching();

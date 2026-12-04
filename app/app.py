@@ -1196,8 +1196,29 @@ def api_bots():
     waiting = []
     if can_create:
         waiting = [{"username": v["username"], "name": v["name"], "slot": v["slot"]} for v in managed.pending().values()]
+    waiting_approval = []
+    if can_create:
+        waiting_approval = [{"bot_id": v["bot_id"], "username": v["username"], "name": v["name"]} for v in managed.unclaimed().values()]
     return jsonify({"bots": bots, "can_create": can_create, "pending": waiting,
+                    "unclaimed": waiting_approval, "manager": managed.status() if can_create else None,
                     "free_slots": max(0, slot.MAX_SLOTS - len(managed.used_slots())) if can_create else 0})
+
+
+@app.route("/api/bots/claim", methods=["POST"])
+@login_required
+def api_bots_claim():
+    """The owner approves a bot that was created with another username than the one typed in the
+    dashboard (it was changed on Telegram's confirm screen)."""
+    data = request.get_json(force=True, silent=True) or {}
+    if not managed.enabled():
+        return jsonify({"ok": False, "message": "Creating bots from the dashboard is not switched on."})
+    try:
+        n = managed.claim(int(data.get("bot_id")))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "message": "Pick a bot first."})
+    except managed.ManagedError as e:
+        return jsonify({"ok": False, "message": str(e)})
+    return jsonify({"ok": True, "slot": n, "message": "Bot added. Now press Connect a channel and pick it."})
 
 
 @app.route("/api/bots/create", methods=["POST"])

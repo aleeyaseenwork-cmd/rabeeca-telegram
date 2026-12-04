@@ -150,6 +150,56 @@ def free_slot(extra_taken=()):
     return None
 
 
+# ------------------------------------------------- manager health, approval --
+
+def _beat(ok, err=""):
+    """The manager process writes a heartbeat so the dashboard can say whether it is alive."""
+    try:
+        _dal().set_setting("managed_heartbeat", json.dumps({"at": int(time.time()), "ok": bool(ok), "err": str(err)[:200]}))
+    except Exception as e:
+        log.warning("Could not write the heartbeat: %s", e)
+
+
+def status():
+    """{"alive": it reported in the last 3 minutes, "ok": its last check worked, "err": last problem}."""
+    hb = _load("managed_heartbeat")
+    alive = bool(hb) and time.time() - hb.get("at", 0) < 180
+    return {"alive": alive, "ok": bool(hb.get("ok")) and alive, "err": hb.get("err", "") if hb else ""}
+
+
+def unclaimed():
+    """Bots created from the manager bot while a creation was pending, but with a username nobody
+    requested (the owner typed another one in Telegram). They wait for the owner's approval."""
+    now = time.time()
+    return {k: v for k, v in _load("managed_unclaimed").items() if isinstance(v, dict) and v.get("expires", 0) > now}
+
+
+def claim(bot_id):
+    """The dashboard owner approves a waiting bot as theirs. Returns the slot it got."""
+    book = unclaimed()
+    meta = book.get(str(bot_id))
+    if not meta:
+        raise ManagedError("That bot is no longer waiting. Create it again if you still need it.")
+    reg = registry()
+    if any(int(m.get("bot_id") or 0) == int(bot_id) for m in reg.values()):
+        raise ManagedError("That bot is already added.")
+    pend = pending()
+    chosen = min(pend.values(), key=lambda v: v["expires"]) if pend else None
+    n = int(chosen["slot"]) if chosen and int(chosen["slot"]) not in used_slots() else free_slot()
+    if not n:
+        raise ManagedError(f"You already have the maximum of {slot.MAX_SLOTS} bots.")
+    reg[n] = {"bot_id": int(meta["bot_id"]), "username": meta["username"], "name": meta.get("name") or "",
+              "owner_id": meta.get("owner_id"), "created": int(time.time())}
+    _save_registry(reg)
+    if chosen:
+        left = {k: v for k, v in _load("managed_pending").items() if k != (chosen["username"] or "").lower()}
+        _dal().set_setting("managed_pending", json.dumps(left))
+    book.pop(str(bot_id), None)
+    _dal().set_setting("managed_unclaimed", json.dumps(book))
+    forget_token(n)
+    return n
+
+
 # ---------------------------------------------------------------- request --
 
 def clean_name(name):
@@ -245,6 +295,15 @@ def handle_update(update):
             return f"known bot @{username} updated"
     req = pending().get(username.lower())
     if not req:
+        if pending():     # the owner is creating a bot right now, maybe with another username: ask them to approve it
+            book = unclaimed()
+            book[str(bot_id)] = {"bot_id": int(bot_id), "username": username, "name": bot.get("first_name") or "",
+                                 "owner_id": (m.get("user") or {}).get("id"), "expires": int(time.time()) + 3600}
+            for k in sorted(book, key=lambda k: book[k]["expires"])[:-10]:      # keep the newest 10
+                book.pop(k)
+            _dal().set_setting("managed_unclaimed", json.dumps(book))
+            log.info("Bot @%s is waiting for the owner's approval in the dashboard", username)
+            return f"waiting for approval: @{username}"
         log.warning("Ignored managed bot @%s: it was not requested from the dashboard", username)
         return f"ignored @{username}: not requested from the dashboard"
     n = int(req["slot"])
@@ -273,6 +332,13 @@ def poll_forever():
         return
     offset, delay = None, 2
     try:
+        me = _api("getMe")
+        log.info("Manager bot is @%s", me.get("username"))
+        _beat(True)
+    except ManagedError as e:
+        log.error("MANAGER_BOT_TOKEN was rejected by Telegram: %s", e)
+        _beat(False, f"Telegram rejected MANAGER_BOT_TOKEN ({e})")
+    try:
         _api("deleteWebhook", {"drop_pending_updates": False})
     except ManagedError:
         pass
@@ -282,8 +348,11 @@ def poll_forever():
             params = {"timeout": 50, "allowed_updates": ["managed_bot"]}
             if offset is not None:
                 params["offset"] = offset
-            for upd in _api("getUpdates", params, timeout=70):
+            batch = _api("getUpdates", params, timeout=70)
+            _beat(True)
+            for upd in batch:
                 offset = upd["update_id"] + 1
+                log.info("Update received: %s", [k for k in upd if k != "update_id"])
                 try:
                     result = handle_update(upd)
                     if result:
@@ -293,5 +362,6 @@ def poll_forever():
             delay = 2
         except ManagedError as e:
             log.warning("Manager bot polling problem: %s (retrying in %ss)", e, delay)
+            _beat(False, str(e))
             time.sleep(delay)
             delay = min(delay * 2, 60)
